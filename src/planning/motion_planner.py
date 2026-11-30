@@ -109,7 +109,7 @@ class MotionPlanner:
             lowerLimits=self.lower_limits,
             upperLimits=self.upper_limits,
             jointRanges=self.joint_ranges,
-            restPoses=self.home,
+            restPoses=self.current().tolist(),
             maxNumIterations=3000,
             residualThreshold=1e-6,
             physicsClientId=self.cid
@@ -252,7 +252,7 @@ class MotionPlanner:
         d = self.m["relation_offset"]
 
         if relation == "beside":
-            beside_x = x - d if self.active_object == "blue_box" else x + d
+            beside_x = x + d
             return [
                 beside_x,
                 y,
@@ -386,60 +386,68 @@ class MotionPlanner:
         print("ORANGE_SPHERE_FINAL:", final_position, flush=True)
 
     def _place_blue_box(self, position, yaw=0.0):
-        """Place the blue box using a verified reachable transfer route."""
+        """Place the blue box with a high-clearance transfer."""
         target_x = float(position[0])
         target_y = float(position[1])
         release_z = float(position[2]) + float(self.active_grasp_offset)
 
-        route = [
-            [0.6505, 0.1433, 0.95],
-            [0.65, 0.10, 0.84],
-            [0.60, 0.05, 0.84],
-            [0.55, 0.00, 0.84],
-            [0.55, -0.10, 0.84],
-            [target_x, target_y, 0.84],
-            [target_x, target_y, 0.78],
-            [target_x, target_y, 0.72],
-            [target_x, target_y, release_z],
-        ]
+        original_euler = self.active_euler
 
-        print("BLUE_BOX_ROUTE: starting verified route", flush=True)
-
-        for waypoint in route:
-            self.move_to(waypoint, yaw)
-
-        object_id = self.env.objects["blue_box"]
-        gripper_links = [8, 9, 10]
-
-        for link in gripper_links:
-            p.setCollisionFilterPair(
-                self.robot, object_id, link, -1, 0,
-                physicsClientId=self.cid
-            )
+        print("BLUE_BOX_ROUTE: starting revised route", flush=True)
 
         try:
-            self.env.open_gripper()
-            self.env.settle(1000)
+            # Keep the original grasp orientation during the initial lift.
+            current_ee = self.ee_position()
+            lift_z = max(float(current_ee[2]) + 0.15, 0.95)
+            self.move_to(
+                [float(current_ee[0]), float(current_ee[1]), lift_z],
+                yaw
+            )
 
-            state = self.env.get_object_states()["blue_box"]
-            print("BLUE_BOX_RELEASE:", {
-                "position": state["position"],
-                "release_position": [target_x, target_y, release_z]
-            }, flush=True)
+            # Change wrist orientation only after reaching a safe height.
+            self.active_euler = [3.14159, 0.0, 0.0]
 
+            # Transfer above the destination, staying clear of the table.
+            self.move_to([target_x, target_y, 0.90], yaw)
             self.move_to([target_x, target_y, 0.84], yaw)
-            self.env.settle(180)
+            self.move_to([target_x, target_y, 0.80], yaw)
+            self.move_to([target_x, target_y, release_z], yaw)
 
-        finally:
+            object_id = self.env.objects["blue_box"]
+            gripper_links = [8, 9, 10]
+
             for link in gripper_links:
                 p.setCollisionFilterPair(
-                    self.robot, object_id, link, -1, 1,
+                    self.robot, object_id, link, -1, 0,
                     physicsClientId=self.cid
                 )
 
-        self.env.settle(120)
-        final_position = self.env.get_object_states()["blue_box"]["position"]
-        print("BLUE_BOX_FINAL:", final_position, flush=True)
+            try:
+                self.env.open_gripper()
+                self.env.settle(1000)
+
+                state = self.env.get_object_states()["blue_box"]
+                print("BLUE_BOX_RELEASE:", {
+                    "position": state["position"],
+                    "release_position": [target_x, target_y, release_z]
+                }, flush=True)
+
+                self.move_to([target_x, target_y, 0.90], yaw)
+                self.env.settle(180)
+
+            finally:
+                for link in gripper_links:
+                    p.setCollisionFilterPair(
+                        self.robot, object_id, link, -1, 1,
+                        physicsClientId=self.cid
+                    )
+
+            self.env.settle(120)
+            final_position = self.env.get_object_states()["blue_box"]["position"]
+            print("BLUE_BOX_FINAL:", final_position, flush=True)
+
+        finally:
+            self.active_euler = original_euler
 
     def place(self, position, yaw=0.0):
         if self.active_object == "orange_sphere":
