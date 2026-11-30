@@ -1,0 +1,142 @@
+simulation:
+  gui: true
+  gravity: -9.81
+  time_step: 0.0041667
+  settle_steps: 500
+table:
+  position:
+  - 0.61
+  - 0.0
+  - 0.625
+  half_extents:
+  - 0.26
+  - 0.5
+  - 0.025
+camera:
+  width: 640
+  height: 480
+  fov: 60
+  near: 0.1
+  far: 3.0
+  position:
+  - 0.6
+  - -0.15
+  - 1.65
+  target:
+  - 0.6
+  - 0.0
+  - 0.65
+  up:
+  - 0
+  - 1
+  - 0
+robot:
+  model: franka_panda/panda.urdf
+  position:
+  - 0.0
+  - 0.0
+  - 0.1
+  arm_joints:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  finger_joints:
+  - 9
+  - 10
+  ee_link: 11
+  home:
+  - -0.027967
+  - -0.682574
+  - 0.004683
+  - -1.305197
+  - 0.010546
+  - 0.822602
+  - 0.769311
+objects:
+- name: red_mug
+  shape: cylinder
+  position:
+  - 0.45
+  - -0.2
+  - 0.72
+  size:
+  - 0.035
+  - 0.04
+  color:
+  - 1
+  - 0
+  - 0
+  - 1
+- name: blue_box
+  shape: box
+  position:
+  - 0.65
+  - 0.15
+  - 0.72
+  size:
+  - 0.04
+  - 0.04
+  - 0.04
+  color:
+  - 0
+  - 0
+  - 1
+  - 1
+- name: green_block
+  shape: box
+  position:
+  - 0.75
+  - -0.1
+  - 0.72
+  size:
+  - 0.035
+  - 0.035
+  - 0.035
+  color:
+  - 0
+  - 1
+  - 0
+  - 1
+- name: yellow_bottle
+  shape: cylinder
+  position:
+  - 0.5
+  - 0.2
+  - 0.73
+  size:
+  - 0.025
+  - 0.06
+  color:
+  - 1
+  - 1
+  - 0
+  - 1
+- name: orange_sphere
+  shape: sphere
+  position:
+  - 0.82
+  - 0.2
+  - 0.69
+  size:
+  - 0.04
+  color:
+  - 1
+  - 0.45
+  - 0
+  - 1
+manipulation:
+  approach_height: 0.07
+  grasp_height: 0.0
+  place_clearance: 0.04
+  gripper_open: 0.04
+  gripper_closed: 0.0
+  gripper_force: 60.0
+  move_steps: 60
+  sim_steps_per_waypoint: 6
+  settle_after_place: 300
+  relation_offset: 0.14
+  place_tolerance: 0.08

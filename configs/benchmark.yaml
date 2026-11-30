@@ -1,0 +1,9 @@
+benchmark:
+  episodes: 150
+  random_seed: 42
+  gui: false
+scene:
+  x_range: [0.42, 0.80]
+  y_range: [-0.25, 0.25]
+  min_object_distance: 0.13
+relations: [beside, on top of, in front of]

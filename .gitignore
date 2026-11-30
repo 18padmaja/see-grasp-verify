@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.DS_Store
+models/*.pt
+models/*.pth
+models/*.ckpt
+results/*
+!results/.gitkeep

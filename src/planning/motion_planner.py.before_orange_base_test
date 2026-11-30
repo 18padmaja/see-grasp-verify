@@ -1,0 +1,412 @@
+import numpy as np
+import pybullet as p
+
+
+class MotionPlanner:
+
+    GRASP_CONFIGS = {
+        "red_mug": {
+            "base": [0.0, 0.0, 0.15],
+            "euler": [np.pi, -0.2, 0.0],
+            "offset": 0.0,
+        },
+        "blue_box": {
+            "base": [0.0, 0.0, 0.15],
+            "euler": [2.2, -1.4, 2.36],
+            "offset": -0.01,
+        },
+        "green_block": {
+            "base": [0.05, 0.10, 0.15],
+            "euler": [3.4, -1.5, 0.0],
+            "offset": -0.01,
+        },
+        "yellow_bottle": {
+            "base": [0.0, 0.0, 0.15],
+            "euler": [3.0, -1.0, 0.0],
+            "offset": 0.02,
+        },
+        "orange_sphere": {
+            "base": [0.30, 0.60, 0.15],
+            "euler": [2.6, -0.8, 0.0],
+            "offset": -0.01,
+        },
+    }
+
+    def __init__(self, env):
+        self.env = env
+        self.cid = env.cid
+        self.robot = env.robot_id
+        self.arm = env.config["robot"]["arm_joints"]
+        self.ee = env.config["robot"]["ee_link"]
+        self.m = env.config["manipulation"]
+        self.home = env.config["robot"]["home"]
+
+        self.active_euler = None
+        self.active_grasp_offset = 0.0
+        self.active_object = None
+
+        self.lower_limits = []
+        self.upper_limits = []
+        self.joint_ranges = []
+
+        for j in self.arm:
+            info = p.getJointInfo(
+                self.robot, j, physicsClientId=self.cid
+            )
+            self.lower_limits.append(info[8])
+            self.upper_limits.append(info[9])
+            self.joint_ranges.append(info[9] - info[8])
+
+    def configure_for_object(self, object_name):
+        if object_name not in self.GRASP_CONFIGS:
+            raise ValueError(
+                f"No verified grasp configuration for {object_name}"
+            )
+
+        cfg = self.GRASP_CONFIGS[object_name]
+
+        self.active_object = object_name
+        self.active_euler = cfg["euler"]
+        self.active_grasp_offset = cfg["offset"]
+
+        p.resetBasePositionAndOrientation(
+            self.robot,
+            cfg["base"],
+            [0, 0, 0, 1],
+            physicsClientId=self.cid
+        )
+
+        for j, q in zip(self.arm, self.home):
+            p.resetJointState(
+                self.robot, j, q, physicsClientId=self.cid
+            )
+            p.setJointMotorControl2(
+                self.robot, j, p.POSITION_CONTROL,
+                targetPosition=q,
+                force=200,
+                physicsClientId=self.cid
+            )
+
+        self.env.open_gripper()
+
+        for _ in range(20):
+            self.env.step()
+
+        return cfg
+
+    def orientation(self, yaw=0.0):
+        if self.active_euler is not None:
+            return p.getQuaternionFromEuler(self.active_euler)
+
+        return p.getQuaternionFromEuler([np.pi, -0.2, yaw])
+
+    def ik(self, position, yaw=0.0):
+        solution = p.calculateInverseKinematics(
+            self.robot,
+            self.ee,
+            position,
+            self.orientation(yaw),
+            lowerLimits=self.lower_limits,
+            upperLimits=self.upper_limits,
+            jointRanges=self.joint_ranges,
+            restPoses=self.home,
+            maxNumIterations=3000,
+            residualThreshold=1e-6,
+            physicsClientId=self.cid
+        )
+        return np.array(solution[:len(self.arm)])
+
+    def within_limits(self, q):
+        for j, v in zip(self.arm, q):
+            info = p.getJointInfo(
+                self.robot, j, physicsClientId=self.cid
+            )
+            if not (
+                info[8] - 1e-3 <= v <= info[9] + 1e-3
+            ):
+                return False
+        return True
+
+    def current(self):
+        return np.array([
+            p.getJointState(
+                self.robot, j, physicsClientId=self.cid
+            )[0]
+            for j in self.arm
+        ])
+
+    def is_reachable(self, position, yaw=0.0, tol=0.02):
+        saved = self.current()
+        q = self.ik(position, yaw)
+
+        ok = self.within_limits(q)
+
+        if ok:
+            for j, v in zip(self.arm, q):
+                p.resetJointState(
+                    self.robot, j, float(v),
+                    physicsClientId=self.cid
+                )
+
+            reached = np.array(
+                p.getLinkState(
+                    self.robot, self.ee,
+                    computeForwardKinematics=True,
+                    physicsClientId=self.cid
+                )[4]
+            )
+
+            ok = np.linalg.norm(
+                reached - np.array(position)
+            ) < tol
+
+            if ok:
+                p.performCollisionDetection(
+                    physicsClientId=self.cid
+                )
+                ok = len(p.getContactPoints(
+                    self.robot, self.env.table_id,
+                    physicsClientId=self.cid
+                )) == 0
+
+        for j, v in zip(self.arm, saved):
+            p.resetJointState(
+                self.robot, j, float(v),
+                physicsClientId=self.cid
+            )
+
+        return bool(ok)
+
+    def move_to(self, position, yaw=0.0):
+        q = self.ik(position, yaw)
+
+        if not self.within_limits(q):
+            raise RuntimeError("Target outside joint limits")
+
+        start = self.current()
+
+        for a in np.linspace(0, 1, self.m["move_steps"]):
+            qi = (1 - a) * start + a * q
+
+            for j, v in zip(self.arm, qi):
+                p.setJointMotorControl2(
+                    self.robot, j, p.POSITION_CONTROL,
+                    targetPosition=float(v),
+                    force=200,
+                    physicsClientId=self.cid
+                )
+
+            for _ in range(self.m["sim_steps_per_waypoint"]):
+                self.env.step()
+
+        for _ in range(240):
+            self.env.step()
+
+        actual_q = self.current()
+        actual_ee = self.ee_position()
+
+        link3_position = p.getLinkState(
+            self.robot, 2, physicsClientId=self.cid
+        )[4]
+        link3_aabb = p.getAABB(
+            self.robot, 2, physicsClientId=self.cid
+        )
+
+        contacts = p.getContactPoints(
+            bodyA=self.robot,
+            physicsClientId=self.cid
+        )
+
+        print("MOVE_DIAGNOSTIC:", {
+            "link3_position": np.round(link3_position, 4).tolist(),
+            "link3_aabb": link3_aabb,
+            "requested_position": np.round(position, 4).tolist(),
+            "actual_position": np.round(actual_ee, 4).tolist(),
+            "joint_error": np.round(actual_q - q, 4).tolist(),
+            "max_joint_error": round(float(np.max(np.abs(actual_q - q))), 4),
+            "contacts": [
+                {
+                    "other_body": c[2],
+                    "robot_link": c[3],
+                    "other_link": c[4],
+                    "distance": round(float(c[8]), 4),
+                    "force": round(float(c[9]), 2)
+                }
+                for c in contacts
+            ]
+        }, flush=True)
+
+    def ee_position(self):
+        return np.array(
+            p.getLinkState(
+                self.robot, self.ee,
+                physicsClientId=self.cid
+            )[4]
+        )
+
+    def destination(
+        self, ref_pos, relation,
+        target_half_height, ref_half_height
+    ):
+        x, y, z = ref_pos
+        d = self.m["relation_offset"]
+
+        if relation in ("beside", "in front of"):
+            return [
+                x - d,
+                y,
+                z - ref_half_height + target_half_height
+            ]
+
+        if relation == "on top of":
+            return [
+                x, y,
+                z + ref_half_height + target_half_height + 0.005
+            ]
+
+        raise ValueError("Unknown relation")
+
+    def pick(self, grasp_position, yaw=0.0):
+        x, y, z = grasp_position
+
+        self.env.open_gripper()
+
+        # Move above the object.
+        self.move_to(
+            [x, y, z + self.m["approach_height"]], yaw
+        )
+
+        # Descend to the grasp position.
+        self.move_to([x, y, z], yaw)
+
+        # Close both fingers using their URDF force limits.
+        for j in self.env.config["robot"]["finger_joints"]:
+            p.setJointMotorControl2(
+                self.robot,
+                j,
+                p.POSITION_CONTROL,
+                targetPosition=0.0,
+                force=20.0,
+                maxVelocity=0.2,
+                physicsClientId=self.cid
+            )
+
+        # Allow the fingers time to close around the object.
+        for _ in range(900):
+            self.env.step()
+
+        # Diagnose finger positions and object contacts.
+        object_id = self.env.objects[self.active_object]
+        finger_positions = [
+            p.getJointState(
+                self.robot, j, physicsClientId=self.cid
+            )[0]
+            for j in self.env.config["robot"]["finger_joints"]
+        ]
+
+        contacts = p.getContactPoints(
+            bodyA=self.robot,
+            bodyB=object_id,
+            physicsClientId=self.cid
+        )
+
+        print("GRASP_DIAGNOSTIC:", {
+            "object": self.active_object,
+            "finger_positions": finger_positions,
+            "contact_count": len(contacts),
+            "contact_links": [c[3] for c in contacts],
+            "normal_forces": [c[9] for c in contacts]
+        }, flush=True)
+
+        # Lift the object.
+        self.move_to([x, y, z + 0.05], yaw)
+
+    def place(self, position, yaw=0.0):
+        x, y, z = position
+        offset = float(self.active_grasp_offset)
+        release_z = z + offset
+
+        clearance = max(
+            float(self.m["approach_height"]),
+            float(self.env.half_height(self.active_object)) + 0.02
+        )
+
+        object_id = self.env.objects[self.active_object]
+
+        def diagnostic(stage):
+            state = self.env.get_object_states()[self.active_object]
+            ee = self.ee_position()
+            contacts = p.getContactPoints(
+                bodyA=self.robot,
+                physicsClientId=self.cid
+            )
+
+            print("PLACE_DIAGNOSTIC:", {
+                "stage": stage,
+                "object_position": state["position"],
+                "ee_position": ee.tolist(),
+                "contacts": [
+                    {
+                        "other_body": c[2],
+                        "robot_link": c[3],
+                        "distance": round(float(c[8]), 4),
+                        "force": round(float(c[9]), 2)
+                    }
+                    for c in contacts
+                ]
+            }, flush=True)
+
+        # First lift vertically at the current location.
+        current_ee = self.ee_position()
+        safe_z = max(
+            float(current_ee[2]) + 0.15,
+            release_z + clearance + 0.15
+        )
+
+        self.move_to(
+            [float(current_ee[0]), float(current_ee[1]), safe_z],
+            yaw
+        )
+        diagnostic("vertical_lift")
+
+        # Move sideways only after reaching a safe height.
+        self.move_to([x, y, safe_z], yaw)
+        diagnostic("high_transfer")
+
+        # Descend vertically to the release position.
+        self.move_to([x, y, release_z], yaw)
+        diagnostic("release_position")
+
+        self.env.open_gripper()
+        self.env.settle(self.m["settle_after_place"])
+
+        finger_positions = [
+            p.getJointState(self.robot, j, physicsClientId=self.cid)[0]
+            for j in self.env.config["robot"]["finger_joints"]
+        ]
+
+        object_contacts = p.getContactPoints(
+            bodyA=self.robot,
+            bodyB=object_id,
+            physicsClientId=self.cid
+        )
+
+        print("RELEASE_DIAGNOSTIC:", {
+            "finger_positions": finger_positions,
+            "object_contacts": [
+                {
+                    "robot_link": c[3],
+                    "distance": round(float(c[8]), 4),
+                    "force": round(float(c[9]), 2)
+                }
+                for c in object_contacts
+            ]
+        }, flush=True)
+
+        diagnostic("after_release")
+
+        # Test a short retreat after opening the gripper.
+        short_retreat_z = release_z + 0.04
+        self.move_to([x, y, short_retreat_z], yaw)
+        self.env.settle(120)
+        diagnostic("short_retreat")
