@@ -116,6 +116,22 @@ class MotionPlanner:
         )
         return np.array(solution[:len(self.arm)])
 
+    def ik_from_rest(self, position, rest_pose, yaw=0.0):
+        solution = p.calculateInverseKinematics(
+            self.robot,
+            self.ee,
+            position,
+            self.orientation(yaw),
+            lowerLimits=self.lower_limits,
+            upperLimits=self.upper_limits,
+            jointRanges=self.joint_ranges,
+            restPoses=list(rest_pose),
+            maxNumIterations=5000,
+            residualThreshold=1e-7,
+            physicsClientId=self.cid
+        )
+        return np.array(solution[:len(self.arm)])
+
     def within_limits(self, q):
         for j, v in zip(self.arm, q):
             info = p.getJointInfo(
@@ -136,51 +152,298 @@ class MotionPlanner:
         ])
 
     def is_reachable(self, position, yaw=0.0, tol=0.02):
-        saved = self.current()
-        q = self.ik(position, yaw)
+        saved_joints = self.current().copy()
+        original_euler = list(self.active_euler)
 
-        ok = self.within_limits(q)
+        if self.active_object == "red_mug":
+            original_base, original_base_orientation = (
+                p.getBasePositionAndOrientation(
+                    self.robot, physicsClientId=self.cid
+                )
+            )
 
-        if ok:
-            for j, v in zip(self.arm, q):
+            base_offsets = [
+                (0.00, 0.00),
+                (0.10, -0.10),
+                (0.10, 0.00),
+                (0.15, 0.00),
+                (0.10, 0.10),
+                (0.15, 0.20),
+                (0.20, 0.20),
+                (0.25, 0.20),
+            ]
+
+            orientations = [
+                [np.pi, -0.2, 0.0],
+                [2.8, -0.2, 0.0],
+                [3.0, -0.2, 0.0],
+                [2.8, -0.4, 0.0],
+                [3.0, -0.4, 0.0],
+            ]
+
+            selected_base = None
+            selected_euler = None
+
+            try:
+                for dx, dy in base_offsets:
+                    candidate_base = [
+                        original_base[0] + dx,
+                        original_base[1] + dy,
+                        original_base[2]
+                    ]
+
+                    p.resetBasePositionAndOrientation(
+                        self.robot,
+                        candidate_base,
+                        original_base_orientation,
+                        physicsClientId=self.cid
+                    )
+
+                    for candidate in orientations:
+                        self.active_euler = candidate
+
+                        for j, v in zip(self.arm, saved_joints):
+                            p.resetJointState(
+                                self.robot, j, float(v),
+                                physicsClientId=self.cid
+                            )
+
+                        q = self.ik_from_rest(
+                            position, self.home, yaw
+                        )
+
+                        if not self.within_limits(q):
+                            continue
+
+                        for j, v in zip(self.arm, q):
+                            p.resetJointState(
+                                self.robot, j, float(v),
+                                physicsClientId=self.cid
+                            )
+
+                        reached = np.array(
+                            p.getLinkState(
+                                self.robot, self.ee,
+                                computeForwardKinematics=True,
+                                physicsClientId=self.cid
+                            )[4]
+                        )
+
+                        error = float(
+                            np.linalg.norm(reached - np.array(position))
+                        )
+
+                        contacts = None
+                        reachable = False
+
+                        if error < tol:
+                            p.performCollisionDetection(
+                                physicsClientId=self.cid
+                            )
+                            contacts = len(p.getContactPoints(
+                                self.robot, self.env.table_id,
+                                physicsClientId=self.cid
+                            ))
+                            reachable = contacts == 0
+
+                        print("RED_MUG_BASE_CANDIDATE:", {
+                            "base": candidate_base,
+                            "orientation": candidate,
+                            "position_error": error,
+                            "table_contacts": contacts,
+                            "reachable": reachable
+                        }, flush=True)
+
+                        if reachable:
+                            selected_base = candidate_base
+                            selected_euler = candidate
+                            break
+
+                    if selected_base is not None:
+                        break
+
+            finally:
+                for j, v in zip(self.arm, saved_joints):
+                    p.resetJointState(
+                        self.robot, j, float(v),
+                        physicsClientId=self.cid
+                    )
+
+                if selected_base is None:
+                    p.resetBasePositionAndOrientation(
+                        self.robot,
+                        original_base,
+                        original_base_orientation,
+                        physicsClientId=self.cid
+                    )
+                    self.active_euler = original_euler
+                else:
+                    p.resetBasePositionAndOrientation(
+                        self.robot,
+                        selected_base,
+                        original_base_orientation,
+                        physicsClientId=self.cid
+                    )
+                    self.active_euler = selected_euler
+
+            if selected_base is not None:
+                print("RED_MUG_CONFIGURATION_SELECTED:", {
+                    "base": selected_base,
+                    "orientation": selected_euler
+                }, flush=True)
+                return True
+
+            print("REACHABILITY_FAILED:", {
+                "object": self.active_object,
+                "original_orientation": original_euler
+            }, flush=True)
+            return False
+
+        candidates = [original_euler]
+
+        if self.active_object == "blue_box":
+            candidates += [
+                [2.2, -1.4, 0.0],
+                [2.2, -1.4, np.pi / 2],
+                [2.2, -1.4, -np.pi / 2],
+                [2.2, -1.4, np.pi],
+                [2.6, -0.8, 0.0],
+                [2.8, -0.2, 0.0],
+            ]
+
+        selected = None
+
+        try:
+            for candidate in candidates:
+                self.active_euler = candidate
+                q = self.ik(position, yaw)
+                reachable = False
+                position_error = None
+                table_contacts = None
+
+                if self.within_limits(q):
+                    for j, v in zip(self.arm, q):
+                        p.resetJointState(
+                            self.robot, j, float(v),
+                            physicsClientId=self.cid
+                        )
+
+                    reached = np.array(
+                        p.getLinkState(
+                            self.robot, self.ee,
+                            computeForwardKinematics=True,
+                            physicsClientId=self.cid
+                        )[4]
+                    )
+
+                    position_error = float(
+                        np.linalg.norm(reached - np.array(position))
+                    )
+
+                    if position_error < tol:
+                        p.performCollisionDetection(
+                            physicsClientId=self.cid
+                        )
+                        table_contacts = len(p.getContactPoints(
+                            self.robot, self.env.table_id,
+                            physicsClientId=self.cid
+                        ))
+                        reachable = table_contacts == 0
+
+                print("REACHABILITY_CANDIDATE:", {
+                    "object": self.active_object,
+                    "orientation": candidate,
+                    "position_error": position_error,
+                    "table_contacts": table_contacts,
+                    "reachable": reachable
+                }, flush=True)
+
+                if reachable:
+                    selected = candidate
+                    break
+
+                for j, v in zip(self.arm, saved_joints):
+                    p.resetJointState(
+                        self.robot, j, float(v),
+                        physicsClientId=self.cid
+                    )
+
+        finally:
+            for j, v in zip(self.arm, saved_joints):
                 p.resetJointState(
                     self.robot, j, float(v),
                     physicsClientId=self.cid
                 )
 
-            reached = np.array(
-                p.getLinkState(
-                    self.robot, self.ee,
-                    computeForwardKinematics=True,
-                    physicsClientId=self.cid
-                )[4]
+            self.active_euler = (
+                original_euler if selected is None else selected
             )
 
-            ok = np.linalg.norm(
-                reached - np.array(position)
-            ) < tol
+        if selected is not None:
+            return True
 
-            if ok:
-                p.performCollisionDetection(
-                    physicsClientId=self.cid
-                )
-                ok = len(p.getContactPoints(
-                    self.robot, self.env.table_id,
-                    physicsClientId=self.cid
-                )) == 0
-
-        for j, v in zip(self.arm, saved):
-            p.resetJointState(
-                self.robot, j, float(v),
-                physicsClientId=self.cid
-            )
-
-        return bool(ok)
+        print("REACHABILITY_FAILED:", {
+            "object": self.active_object,
+            "original_orientation": original_euler
+        }, flush=True)
+        return False
 
     def move_to(self, position, yaw=0.0):
         q = self.ik(position, yaw)
 
+        if not self.within_limits(q) and getattr(self, "active_object", None) == "orange_sphere":
+            original_euler = self.active_euler
+
+            candidates = [
+                [2.8, -0.2, 0.0],
+                [2.8, -0.4, 0.0],
+                [2.8, 0.0, 0.0],
+                [3.0, -0.2, 0.0],
+                [2.4, -0.2, 0.0],
+                [2.6, -0.4, 0.0],
+                [2.4, -0.8, 0.0],
+            ]
+
+            for candidate in candidates:
+                self.active_euler = candidate
+                candidate_q = self.ik(position, yaw)
+
+                if self.within_limits(candidate_q):
+                    q = candidate_q
+                    print("IK_ORIENTATION_FALLBACK:", {
+                        "object": self.active_object,
+                        "target": np.round(position, 4).tolist(),
+                        "previous_orientation": original_euler,
+                        "selected_orientation": candidate,
+                    }, flush=True)
+                    break
+            else:
+                self.active_euler = original_euler
+
         if not self.within_limits(q):
+            current = self.current()
+            joint_details = []
+            for joint, value in zip(self.arm, q):
+                info = p.getJointInfo(
+                    self.robot, joint, physicsClientId=self.cid
+                )
+                joint_details.append({
+                    "joint": info[1].decode("utf-8"),
+                    "requested": round(float(value), 4),
+                    "lower_limit": round(float(info[8]), 4),
+                    "upper_limit": round(float(info[9]), 4)
+                })
+
+            print("MOVE_REJECTED_JOINT_LIMITS:", {
+                "object": getattr(self, "active_object", "unknown"),
+                "target": np.round(position, 4).tolist(),
+                "yaw": float(yaw),
+                "active_euler": self.active_euler,
+                "current_joints": np.round(current, 4).tolist(),
+                "requested_joints": np.round(q, 4).tolist(),
+                "joint_details": joint_details
+            }, flush=True)
+
             raise RuntimeError("Target outside joint limits")
 
         start = self.current()
@@ -199,6 +462,18 @@ class MotionPlanner:
             for _ in range(self.m["sim_steps_per_waypoint"]):
                 self.env.step()
 
+            table_contacts = p.getContactPoints(
+                bodyA=self.robot,
+                bodyB=self.env.table_id,
+                physicsClientId=self.cid
+            )
+            if table_contacts:
+                print("PATH_TABLE_COLLISION:", {
+                    "waypoint": round(float(a), 3),
+                    "robot_links": sorted(set(c[3] for c in table_contacts)),
+                    "forces": [round(float(c[9]), 2) for c in table_contacts]
+                }, flush=True)
+
         for _ in range(240):
             self.env.step()
 
@@ -208,12 +483,14 @@ class MotionPlanner:
         link3_position = p.getLinkState(
             self.robot, 2, physicsClientId=self.cid
         )[4]
+
         link3_aabb = p.getAABB(
             self.robot, 2, physicsClientId=self.cid
         )
 
         contacts = p.getContactPoints(
             bodyA=self.robot,
+            bodyB=self.env.table_id,
             physicsClientId=self.cid
         )
 
@@ -251,17 +528,29 @@ class MotionPlanner:
         x, y, z = ref_pos
         d = self.m["relation_offset"]
 
-        if relation == "beside":
-            beside_x = x + d
-            return [
-                beside_x,
-                y,
-                z - ref_half_height + target_half_height
-            ]
+        if relation in ("beside", "in front of"):
+            table = self.env.config["table"]
+            table_x = float(table["position"][0])
+            table_half_x = float(table["half_extents"][0])
+            spec = self.env.specs[self.active_object]
+            margin = float(spec["size"][0]) + 0.01
+            min_x = table_x - table_half_x + margin
+            max_x = table_x + table_half_x - margin
 
-        if relation == "in front of":
+            if relation == "beside":
+                preferred_x = x + d
+                alternate_x = x - d
+                if min_x <= preferred_x <= max_x:
+                    destination_x = preferred_x
+                elif min_x <= alternate_x <= max_x:
+                    destination_x = alternate_x
+                else:
+                    destination_x = float(np.clip(preferred_x, min_x, max_x))
+            else:
+                destination_x = float(np.clip(x - d, min_x, max_x))
+
             return [
-                x - d,
+                destination_x,
                 y,
                 z - ref_half_height + target_half_height
             ]
@@ -327,11 +616,13 @@ class MotionPlanner:
         }, flush=True)
 
         # Lift the object.
-        self.move_to([x, y, z + 0.05], yaw)
+        lift_distance = 0.06 if self.active_object in ("blue_box", "green_block") else 0.05
+        self.move_to([x, y, z + lift_distance], yaw)
 
-    def _place_orange_sphere(self, position, yaw=0.0):
+    def _place_orange_sphere(self, position, yaw=0.0, relation=None):
         """Transfer and release the orange sphere using a verified safe route."""
-        x, y, _ = position
+        x, y, z = position
+        release_z = float(z) + float(self.active_grasp_offset)
 
         route = [
             [0.82, 0.2023, 1.05],
@@ -340,8 +631,6 @@ class MotionPlanner:
             [0.65, 0.10, 1.15],
             [0.60, -0.05, 1.15],
             [0.65, -0.10, 1.15],
-            [x, y, 1.15],
-            [x, y, 1.00],
         ]
 
         print("ORANGE_SPHERE_ROUTE: starting verified route", flush=True)
@@ -349,10 +638,18 @@ class MotionPlanner:
         for waypoint in route:
             self.move_to(waypoint, yaw)
 
+        original_euler = self.active_euler
+        if relation == "on top of":
+            self.active_euler = [2.6, -0.8, 0.0]
+        else:
+            self.active_euler = [2.8, -0.2, 0.0]
+
+        self.move_to([x, y, release_z + 0.15], yaw)
+        self.move_to([x, y, release_z], yaw)
+
         object_id = self.env.objects["orange_sphere"]
         gripper_links = [8, 9, 10]
 
-        # Disable gripper-object collisions so the sphere can fall freely.
         for link in gripper_links:
             p.setCollisionFilterPair(
                 self.robot, object_id, link, -1, 0,
@@ -366,11 +663,10 @@ class MotionPlanner:
             state = self.env.get_object_states()["orange_sphere"]
             print("ORANGE_SPHERE_RELEASE:", {
                 "position": state["position"],
-                "release_height": 1.00
+                "release_height": release_z
             }, flush=True)
 
-            # Retreat vertically while gripper collisions remain disabled.
-            self.move_to([x, y, 1.15], yaw)
+            self.move_to([x, y, release_z + 0.15], yaw)
             self.env.settle(120)
 
         finally:
@@ -405,7 +701,7 @@ class MotionPlanner:
             )
 
             # Change wrist orientation only after reaching a safe height.
-            self.active_euler = [3.14159, 0.0, 0.0]
+            self.active_euler = [2.6, -0.8, 0.0]
 
             # Transfer above the destination, staying clear of the table.
             self.move_to([target_x, target_y, 0.90], yaw)
@@ -449,9 +745,9 @@ class MotionPlanner:
         finally:
             self.active_euler = original_euler
 
-    def place(self, position, yaw=0.0):
+    def place(self, position, yaw=0.0, relation=None):
         if self.active_object == "orange_sphere":
-            self._place_orange_sphere(position, yaw)
+            self._place_orange_sphere(position, yaw, relation)
             return
         if self.active_object == "blue_box":
             self._place_blue_box(position, yaw)
@@ -513,21 +809,17 @@ class MotionPlanner:
         diagnostic("release_position")
 
         self.env.open_gripper()
-        self.env.settle(180)
-
-        finger_positions = [
-            p.getJointState(self.robot, j, physicsClientId=self.cid)[0]
-            for j in self.env.config["robot"]["finger_joints"]
-        ]
-
-        # Temporarily prevent the open gripper from dragging the released object.
         gripper_links = [8, 9, 10]
         for link in gripper_links:
             p.setCollisionFilterPair(
                 self.robot, object_id, link, -1, 0,
                 physicsClientId=self.cid
             )
-
+        self.env.settle(180)
+        finger_positions = [
+            p.getJointState(self.robot, j, physicsClientId=self.cid)[0]
+            for j in self.env.config['robot']['finger_joints']
+        ]
         self.env.settle(120)
 
         print("RELEASE_DIAGNOSTIC:", {

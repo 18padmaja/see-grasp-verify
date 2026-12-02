@@ -88,6 +88,18 @@ def run_episode(env, instruction):
 
         orientation = p_orientation = planner.orientation()
 
+        rec["estimated_target_position"] = target_est.tolist()
+        rec["estimated_reference_position"] = reference_est.tolist()
+        rec["grasp_position"] = grasp_position.tolist()
+        rec["approach_position"] = approach_position.tolist()
+
+        print("PIPELINE_REACHABILITY_INPUT:", {
+            "object": target_name,
+            "target_position": target_est.tolist(),
+            "grasp_position": grasp_position.tolist(),
+            "approach_position": approach_position.tolist()
+        }, flush=True)
+
         if not planner.is_reachable(approach_position):
             rec["failure_mode"] = "UnreachableGrasp"
             return rec
@@ -131,7 +143,7 @@ def run_episode(env, instruction):
             return rec
 
         # 8. Place the object.
-        planner.place(destination)
+        planner.place(destination, relation=parsed['relation'])
 
         final_states = env.get_object_states()
 
